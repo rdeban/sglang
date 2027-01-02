@@ -376,6 +376,8 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     # KV-sharded extend.
     kv_shard_slot_table: Optional[torch.Tensor] = None
     npu_attention: Optional[NPUQSAAttentionMetadata] = None
+    tree_attn_bitmask: Optional[torch.Tensor] = None
+    tree_prefix_lengths: Optional[torch.Tensor] = None
 
 
 class QSAMTPSharedSparseIndices:
@@ -546,6 +548,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._fa3_page_tables: Dict[int, torch.Tensor] = {}
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
+        self._graph_tree_attn_bitmask: Optional[torch.Tensor] = None
         self._verify_mask = None
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
@@ -896,11 +899,37 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         speculative_paged = self._is_speculative_paged_mode(forward_batch.forward_mode)
         prefill_sequence_lengths_cpu = None
+        tree_attn_bitmask = None
+        tree_prefix_lengths = None
         if speculative_paged:
-            logical_positions = forward_batch.positions
-            if logical_positions.ndim == 2:
-                logical_positions = logical_positions[0]
-            logical_positions = logical_positions.flatten()
+            from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+
+            spec_info = forward_batch.spec_info
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                and isinstance(spec_info, DFlashVerifyInput)
+                and spec_info.tree_attn_bitmask is not None
+            ):
+                tree_attn_bitmask = spec_info.tree_attn_bitmask.reshape(-1).to(
+                    torch.int32
+                )
+                draft_w = int(spec_info.draft_token_num)
+                bs_tree = forward_batch.req_pool_indices.numel()
+                tree_prefix_lengths = (
+                    forward_batch.seq_lens[:bs_tree]
+                    .to(torch.int32)
+                    .repeat_interleave(draft_w)
+                )
+                logical_positions = tree_prefix_lengths.to(
+                    torch.int64
+                ) + torch.arange(
+                    draft_w, device=tree_prefix_lengths.device, dtype=torch.int64
+                ).repeat(bs_tree)
+            else:
+                logical_positions = forward_batch.positions
+                if logical_positions.ndim == 2:
+                    logical_positions = logical_positions[0]
+                logical_positions = logical_positions.flatten()
             sequence_lengths = (logical_positions + 1).to(torch.int32)
             row_to_request = self._speculative_row_to_request(
                 forward_batch, logical_positions.numel()
@@ -1095,6 +1124,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             indexer_metadata=indexer_metadata,
             row_req_pool_indices=row_req_pool_indices,
             npu_attention=npu_attention,
+            tree_attn_bitmask=tree_attn_bitmask,
+            tree_prefix_lengths=tree_prefix_lengths,
         )
 
     def _prepare_npu_qsa(self, indexer_metadata, mode, spec_info, batch=None):
@@ -1172,6 +1203,142 @@ class QwenSparseAttnBackend(AttentionBackend):
     def verify_mask(self) -> Optional[VerifyMask]:
         return self._verify_mask
 
+    def update_verify_buffers_to_fill_after_draft(
+        self, spec_info, cuda_graph_bs: Optional[int]
+    ) -> None:
+        from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+
+        if (
+            cuda_graph_bs is None
+            or self._graph_tree_attn_bitmask is None
+            or not isinstance(spec_info, DFlashVerifyInput)
+            or spec_info.tree_attn_bitmask is None
+        ):
+            return
+        flat = spec_info.tree_attn_bitmask.reshape(-1)
+        n = min(flat.numel(), self._graph_tree_attn_bitmask.numel())
+        self._graph_tree_attn_bitmask[:n].copy_(flat[:n])
+
+    @staticmethod
+    def _apply_tree_mask_to_topk(
+        topk_indices: torch.Tensor, metadata: QwenSparseAttnMetadata
+    ) -> torch.Tensor:
+        bitmask = metadata.tree_attn_bitmask
+        if bitmask is None:
+            return topk_indices
+        prefix_lens = (
+            metadata.indexer_metadata.graph_prefix_lengths
+            if metadata.indexer_metadata.graph_prefix_lengths is not None
+            else metadata.tree_prefix_lengths
+        )
+        if prefix_lens is None:
+            return topk_indices
+        rows = topk_indices.shape[0]
+        rel = topk_indices - prefix_lens[:rows].unsqueeze(1)
+        in_draft = rel >= 0
+        allowed = ((bitmask[:rows].unsqueeze(1) >> rel.clamp(0, 30)) & 1) != 0
+        return torch.where(
+            in_draft & (~allowed),
+            torch.full_like(topk_indices, -1),
+            topk_indices,
+        )
+
+    def commit_qsa_tree_verify(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_lens: torch.Tensor,
+        draft_token_num: int,
+        model,
+    ) -> None:
+        """Compact QSA pending index-key ring along the winning tree path and
+        re-compress any group completed within the accepted suffix."""
+        pool = self.token_to_kv_pool
+        if pool is None:
+            return
+        layer_ids = pool.layer_router.layer_ids()
+        if not layer_ids:
+            return
+        bs = int(req_pool_indices.numel())
+        if bs == 0:
+            return
+        device = req_pool_indices.device
+        ring_size = int(pool.qsa_ring_size)
+        ratio = int(pool.qsa_compress_ratio)
+        k_range = torch.arange(draft_token_num, device=device, dtype=torch.int64)
+        valid = k_range.unsqueeze(0) < accept_lens[:bs].to(torch.int64).unsqueeze(1)
+        row_off = (
+            torch.arange(bs, device=device, dtype=torch.int64) * draft_token_num
+        ).unsqueeze(1)
+        nodes = (accept_index[:bs].to(torch.int64) - row_off).clamp(
+            min=0, max=draft_token_num - 1
+        )
+        req_base = req_pool_indices[:bs].to(torch.int64).unsqueeze(1) * ring_size
+        pref = prefix_lens[:bs].to(torch.int64).unsqueeze(1)
+        src_slots = req_base + (pref + nodes) % ring_size
+        dst_slots = req_base + (pref + k_range.unsqueeze(0)) % ring_size
+        # All (b, k) dst_slots are pairwise distinct (ring_size >= draft_token_num
+        # and distinct req_pool_indices), so index_select + index_copy_ is race-free
+        # and requires zero host synchronization.
+        effective_src = torch.where(valid, src_slots, dst_slots).reshape(-1)
+        flat_dst = dst_slots.reshape(-1)
+        for layer_id in layer_ids:
+            key_buf = pool.get_qsa_key_state_buffer(layer_id)
+            key_buf.index_copy_(0, flat_dst, key_buf.index_select(0, effective_src))
+        rope_buf = pool.qsa_rope_position_buffer
+        rope_buf.index_copy_(0, flat_dst, rope_buf.index_select(0, effective_src))
+
+        # Sync-free re-compression of any completed compress_ratio block inside
+        # the accepted suffix: non-boundary rows write to inert reserved slot 0
+        # (matching _compress_decode_cuda_graph).
+        accepted_pos = pref + k_range.unsqueeze(0)
+        boundary = valid & (((accepted_pos + 1) % ratio) == 0)
+        flat_boundary = boundary.reshape(-1)
+        flat_end_pos = torch.where(
+            boundary, accepted_pos, torch.zeros_like(accepted_pos)
+        ).reshape(-1)
+        flat_reqs = (
+            req_pool_indices[:bs].to(torch.int64).repeat_interleave(draft_token_num)
+        )
+        offsets = torch.arange(ratio, device=device, dtype=torch.int64) - (ratio - 1)
+        group_positions = (
+            flat_end_pos.unsqueeze(1) + offsets.unsqueeze(0)
+        ).clamp_min(0)
+        group_ring_locs = flat_reqs.unsqueeze(1) * ring_size + (
+            group_positions % ring_size
+        )
+        raw_loc = self.req_to_token[flat_reqs, flat_end_pos].to(torch.int64) // ratio
+        compressed_locs = torch.where(
+            flat_boundary, raw_loc, torch.zeros_like(raw_loc)
+        )
+        from sglang.srt.layers.attention.qsa.qsa_indexer import average_pool_qsa_keys
+
+        lm = getattr(model, "language_model", model)
+        layers = getattr(getattr(lm, "model", lm), "layers", None)
+        if layers is None:
+            return
+        group_ring_locs_i32 = group_ring_locs.to(torch.int32)
+        compressed_locs_i32 = compressed_locs.to(torch.int32)
+        for layer_id in layer_ids:
+            layer = layers[layer_id]
+            indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+            if indexer is None:
+                continue
+            if indexer._use_fused_compress(pool):
+                indexer._fused_compress_store(
+                    pool, group_ring_locs_i32, compressed_locs_i32
+                )
+                continue
+            key_groups = pool.get_qsa_key_state_buffer(layer_id)[group_ring_locs]
+            pooled = average_pool_qsa_keys(key_groups)
+            rope_pos = indexer._rope_from_matrix(rope_buf[group_ring_locs[:, 0]])
+            normalized = indexer.normalize_compressed_keys(pooled, rope_pos)
+            pool.set_qsa_compressed_k_buffer(
+                layer_id, compressed_locs, normalized.contiguous()
+            )
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         if self.device is None:
             raise RuntimeError(
@@ -1248,6 +1415,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             torch.zeros(max_bs, dtype=torch.int32, pin_memory=True) for _ in range(2)
         ]
         self._extend_lens_pin_idx = 0
+        self._graph_tree_attn_bitmask = torch.full(
+            (max_num_tokens,), -1, dtype=torch.int32, device=self.device
+        )
 
     def _capture_cuda_graph_metadata(
         self,
@@ -1341,6 +1511,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             fa2_cu_seqlens_q=self._graph_cu_seqlens_q[: metadata_rows + 1],
             req_to_token=self.req_to_token,
             npu_attention=npu_attention,
+            tree_attn_bitmask=(
+                self._graph_tree_attn_bitmask[:metadata_rows]
+                if forward_mode.is_target_verify()
+                else None
+            ),
         )
         if _is_npu and self._can_replay_with_gpu_kernels(metadata, seq_lens):
             # [NPU QSA block path] Reuse the replay fast path to fill the buffers.
@@ -1370,6 +1545,20 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> None:
         self._require_chain_speculation(forward_mode, spec_info)
         metadata = self._cuda_graph_metadata[(forward_mode, bs)]
+        if forward_mode.is_target_verify() and metadata.tree_attn_bitmask is not None:
+            from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+
+            if (
+                isinstance(spec_info, DFlashVerifyInput)
+                and spec_info.tree_attn_bitmask is not None
+            ):
+                flat = spec_info.tree_attn_bitmask.reshape(-1)
+                n = min(flat.numel(), metadata.tree_attn_bitmask.numel())
+                metadata.tree_attn_bitmask[:n].copy_(flat[:n])
+                if n < metadata.tree_attn_bitmask.numel():
+                    metadata.tree_attn_bitmask[n:].fill_(-1)
+            else:
+                metadata.tree_attn_bitmask.fill_(-1)
         # Compressed addressing is arithmetic over req_to_token; pure reads below.
         if self._can_replay_with_gpu_kernels(metadata, seq_lens):
             self._replay_cuda_graph_metadata_gpu(
@@ -2791,6 +2980,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata.npu_attention,
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
+        if metadata.tree_attn_bitmask is not None:
+            topk_indices = self._apply_tree_mask_to_topk(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:

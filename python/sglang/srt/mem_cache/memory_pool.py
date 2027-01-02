@@ -184,7 +184,11 @@ if _is_xpu:
 
 
 def conv_window_dedup_enabled(
-    is_npu: bool, is_cpu: bool, speculative_eagle_topk: Optional[int], is_kda: bool
+    is_npu: bool,
+    is_cpu: bool,
+    speculative_eagle_topk: Optional[int],
+    is_kda: bool,
+    is_tree_verify: bool = False,
 ) -> bool:
     """Whether the deduplicated sliding-window conv-intermediate layout is safe.
 
@@ -197,6 +201,7 @@ def conv_window_dedup_enabled(
         not is_npu
         and not is_cpu
         and not is_kda
+        and not is_tree_verify
         and (speculative_eagle_topk is None or speculative_eagle_topk <= 1)
     )
 
@@ -236,6 +241,7 @@ def spec_intermediate_bytes_per_req(
     *,
     speculative_eagle_topk: Optional[int] = None,
     enable_linear_lossless_verify: bool = False,
+    is_tree_verify: bool = False,
 ) -> int:
     """Bytes of per-request target-verify scratch that MambaPool really allocates.
 
@@ -259,7 +265,7 @@ def spec_intermediate_bytes_per_req(
 
     conv_itemsize = cache_params.dtype.conv.itemsize
     if not shape.disable_conv_window_dedup and conv_window_dedup_enabled(
-        _is_npu, _is_cpu, speculative_eagle_topk, is_kda
+        _is_npu, _is_cpu, speculative_eagle_topk, is_kda, is_tree_verify=is_tree_verify
     ):
         # One shared [dim, D + Kconv - 2] buffer per (layer, slot); step t is an
         # overlapping as_strided view at columns [t, t + Kconv - 1).
@@ -878,6 +884,7 @@ class MambaPool:
         enable_memory_saver: bool = False,
         speculative_num_draft_tokens: Optional[int] = None,
         speculative_eagle_topk: Optional[int] = None,
+        is_tree_verify: bool = False,
         enable_linear_replayssm: bool = False,
         linear_replayssm_cache_len: int = 16,
         envelope_layout: bool = False,
@@ -1008,7 +1015,7 @@ class MambaPool:
             replayssm_cursor = None
             if self.replayssm_is_mamba2:
                 assert speculative_num_draft_tokens is not None
-                if speculative_eagle_topk not in (None, 1):
+                if speculative_eagle_topk not in (None, 1) or is_tree_verify:
                     raise ValueError(
                         "--enable-linear-replayssm-spec for Mamba2 requires a "
                         f"linear draft chain, got topk={speculative_eagle_topk}."
@@ -1230,7 +1237,11 @@ class MambaPool:
                 dedup_conv_window = (
                     not cache_params.shape.disable_conv_window_dedup
                     and conv_window_dedup_enabled(
-                        _is_npu, _is_cpu, speculative_eagle_topk, cache_params.is_kda
+                        _is_npu,
+                        _is_cpu,
+                        speculative_eagle_topk,
+                        cache_params.is_kda,
+                        is_tree_verify=is_tree_verify,
                     )
                 )
                 self._intermediate_conv_window_phys = []
@@ -1761,6 +1772,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         enable_mamba_extra_buffer_lazy: bool = False,
         speculative_num_draft_tokens: int = None,
         speculative_eagle_topk: Optional[int] = None,
+        is_tree_verify: bool = False,
         enable_overlap_schedule: bool = True,
         start_layer: Optional[int] = None,
         enable_linear_replayssm: bool = False,
@@ -1808,6 +1820,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_mamba_extra_buffer=enable_mamba_extra_buffer,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
             speculative_eagle_topk=speculative_eagle_topk,
+            is_tree_verify=is_tree_verify,
             enable_linear_replayssm=enable_linear_replayssm,
             linear_replayssm_cache_len=linear_replayssm_cache_len,
             mamba_envelope_layout=mamba_envelope_layout,
@@ -1831,6 +1844,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         enable_mamba_extra_buffer: bool,
         speculative_num_draft_tokens: int = None,
         speculative_eagle_topk: Optional[int] = None,
+        is_tree_verify: bool = False,
         enable_linear_replayssm: bool = False,
         linear_replayssm_cache_len: int = 16,
         mamba_envelope_layout: bool = False,
@@ -1858,6 +1872,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_memory_saver=self.enable_memory_saver,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
             speculative_eagle_topk=speculative_eagle_topk,
+            is_tree_verify=is_tree_verify,
             enable_linear_replayssm=enable_linear_replayssm,
             linear_replayssm_cache_len=linear_replayssm_cache_len,
             envelope_layout=mamba_envelope_layout,
@@ -1975,6 +1990,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         draft_model_idx: int,
         speculative_num_draft_tokens: int = None,
         speculative_eagle_topk: Optional[int] = None,
+        is_tree_verify: bool = False,
     ) -> HybridReqToTokenPool:
         """Shallow copy that shares the req_to_token mapping but owns a fresh mamba
         pool keyed on a single draft layer. Used by multi-layer EAGLE draft workers:
@@ -1991,6 +2007,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_mamba_extra_buffer=enable_mamba_extra_buffer,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
             speculative_eagle_topk=speculative_eagle_topk,
+            is_tree_verify=is_tree_verify,
         )
         clone.req_index_to_mamba_index_mapping = self.req_index_to_mamba_index_mapping
         if enable_mamba_extra_buffer:

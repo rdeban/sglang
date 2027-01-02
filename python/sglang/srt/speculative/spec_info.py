@@ -153,6 +153,16 @@ class SpeculativeAlgorithm(Enum):
     def uses_block_verify(self) -> bool:
         return self.is_dflash_family() or self.is_dfly()
 
+    def uses_tree_verify(self, spec_cfg) -> bool:
+        return (
+            (spec_cfg.speculative_eagle_topk or 0) > 1
+            or self.is_ngram()
+            or (
+                self.is_dflash_family()
+                and spec_cfg.speculative_dflash_selector == "tree"
+            )
+        )
+
     def is_standalone(self) -> bool:
         return self == SpeculativeAlgorithm.STANDALONE
 

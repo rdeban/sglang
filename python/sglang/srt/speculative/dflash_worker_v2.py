@@ -1588,6 +1588,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                 self._dflash_selector_mode = fallback
                 self._dflash_tree_enabled = False
+                from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+                    HybridLinearAttnBackend,
+                )
+
+                if isinstance(target_attn_backend, HybridLinearAttnBackend):
+                    target_attn_backend.linear_attn_backend.tree_verify = False
             else:
                 self._dflash_tree_enabled = True
                 if self._target_tp_rank == 0:
@@ -3646,6 +3652,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
         commit_lens: torch.Tensor,
+        accept_index: Optional[torch.Tensor] = None,
     ) -> None:
         """Commit Mamba intermediate states for accepted verify steps.
 
@@ -3658,7 +3665,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         attn_backend = self.target_worker.model_runner.attn_backend
 
         mamba_steps_to_track = None
-        if self._use_commit_metadata:
+        if accept_index is not None:
+            from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+                fused_commit_track_indices,
+            )
+
+            track_grid = (
+                mamba_track_grid(batch.tree_cache.page_size)
+                if batch.mamba_track_indices is not None
+                else 0
+            )
+            last_correct_step_indices, mamba_steps_to_track = (
+                fused_commit_track_indices(
+                    accept_index,
+                    commit_lens,
+                    seq_lens_pre_verify if track_grid > 0 else None,
+                    int(self.block_size),
+                    track_grid,
+                )
+            )
+        elif self._use_commit_metadata:
             bs = commit_lens.numel()
             if (
                 self._mamba_commit_buffers is None
@@ -5061,6 +5087,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             retrieve_index = tree_meta["retrieve_index"]
             retrieve_next_token = tree_meta["retrieve_next_token"]
             retrieve_next_sibling = tree_meta["retrieve_next_sibling"]
+            tree_attn_bitmask = tree_meta["attn_mask"]
             verify_input = DFlashVerifyInput(
                 draft_token=draft_tokens.reshape(-1),
                 positions=verify_positions,
@@ -5069,6 +5096,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 retrieve_index=retrieve_index,
                 retrieve_next_token=retrieve_next_token,
                 retrieve_next_sibling=retrieve_next_sibling,
+                tree_attn_bitmask=tree_attn_bitmask,
                 is_tree=True,
                 max_tree_depth=int(self.block_size),
                 tree_topk=int(self.selector.top_k),
@@ -5264,6 +5292,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 num_correct_drafts,
                 self.target_worker.model_runner.token_to_kv_pool_allocator,
             )
+            from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+                HybridLinearAttnBackend,
+            )
+            from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+                QwenSparseAttnBackend,
+            )
+
+            target_backend = self.target_worker.model_runner.attn_backend
+            full_attn_backend = (
+                target_backend.full_attn_backend
+                if isinstance(target_backend, HybridLinearAttnBackend)
+                else target_backend
+            )
+            if isinstance(full_attn_backend, QwenSparseAttnBackend):
+                assert seq_lens_pre_verify is not None
+                full_attn_backend.commit_qsa_tree_verify(
+                    req_pool_indices=batch.req_pool_indices[:bs],
+                    prefix_lens=seq_lens_pre_verify,
+                    accept_index=accept_tree.accept_index,
+                    accept_lens=accept_tree.accept_lens,
+                    draft_token_num=int(self.block_size),
+                    model=self.target_worker.model_runner.model,
+                )
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = _compact_accept_to_front(
                     logits_output.hidden_states,
@@ -5353,6 +5404,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 seq_lens_post_verify=accept.new_seq_lens,
                 commit_lens=accept.accept_lens,
+                accept_index=(
+                    accept_tree.accept_index if use_tree_verify_step else None
+                ),
             )
 
         if on_publish is not None:

@@ -42,6 +42,7 @@ class DFlashVerifyInput(SpecInput):
     retrieve_index: Optional[torch.Tensor] = None
     retrieve_next_token: Optional[torch.Tensor] = None
     retrieve_next_sibling: Optional[torch.Tensor] = None
+    tree_attn_bitmask: Optional[torch.Tensor] = None
     is_tree: bool = False
     max_tree_depth: int = 0
     tree_topk: int = 1

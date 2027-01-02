@@ -61,7 +61,9 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_cache_chunk_size,
 )
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import is_hip, is_pin_memory_available
 
@@ -143,7 +145,7 @@ class MambaAttnBackendBase(AttentionBackend):
         self.pad_slot_id = PAD_SLOT_ID
         self.device = model_runner.device
         self.topk = get_spec().speculative_eagle_topk or 0
-        self.tree_verify = self.topk > 1 or model_runner.spec_algorithm.is_ngram()
+        self.tree_verify = model_runner.spec_algorithm.uses_tree_verify(get_spec())
         self.is_draft_worker = model_runner.is_draft_worker
         self.req_to_token_pool: HybridReqToTokenPool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
@@ -680,7 +682,9 @@ class MambaAttnBackendBase(AttentionBackend):
         if not self.tree_verify or cuda_graph_bs is None:
             return
         if (
-            not isinstance(spec_info, EagleVerifyInput)
+            not isinstance(
+                spec_info, (EagleVerifyInput, DFlashVerifyInput, NgramVerifyInput)
+            )
             or spec_info.retrieve_next_token is None  # dummy / capture runs
         ):
             return

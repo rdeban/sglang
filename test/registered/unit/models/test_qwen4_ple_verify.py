@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen4_exp
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -202,53 +203,77 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
     def test_ngram_tree_topk_greater_than_one_uses_branch_contexts(self):
         next_token = torch.tensor([[1, -1, -1], [1, -1, -1], [1, -1, -1]])
         next_sibling = torch.tensor([[-1, 2, -1], [-1, 2, -1], [-1, 2, -1]])
-        spec_info = NgramVerifyInput(
-            custom_mask=torch.ones(27, dtype=torch.bool),
-            retrieve_next_token=next_token,
-            retrieve_next_sibling=next_sibling,
-            draft_token_num=3,
-        )
-        with self._case(
-            False,
-            [3, 2, 0],
-            spec_algorithm=SpeculativeAlgorithm.NGRAM,
-            spec_info=spec_info,
-            tree_links=(next_token, next_sibling),
-        ) as case:
-            self.assertEqual(case.batch.tree_parent_indices.tolist(), [[-1, 0, 0]] * 3)
-            self.assertEqual(
-                case.batch.ngram_context[0].tolist(),
-                [[6, 7, 1], [7, 1, 2], [7, 1, 3]],
-            )
-            self.assertEqual(
-                case.batch.ngram_context[1].tolist(),
-                [[10, 11, 4], [11, 4, 5], [17, 17, 17]],
-            )
-            self.assertEqual(case.batch.ngram_context[2].tolist(), [[17] * 3] * 3)
+        cases = [
+            (
+                SpeculativeAlgorithm.NGRAM,
+                NgramVerifyInput(
+                    custom_mask=torch.ones(27, dtype=torch.bool),
+                    retrieve_next_token=next_token,
+                    retrieve_next_sibling=next_sibling,
+                    draft_token_num=3,
+                ),
+            ),
+            (
+                SpeculativeAlgorithm.DFLASH,
+                DFlashVerifyInput(
+                    draft_token=torch.arange(1, 10),
+                    positions=torch.arange(9),
+                    draft_token_num=3,
+                    retrieve_next_token=next_token.to(torch.int64),
+                    retrieve_next_sibling=next_sibling.to(torch.int64),
+                    is_tree=True,
+                ),
+            ),
+        ]
+        for algo, spec_info in cases:
+            with self.subTest(algo=algo):
+                with self._case(
+                    False,
+                    [3, 2, 0],
+                    spec_algorithm=algo,
+                    spec_info=spec_info,
+                    tree_links=(next_token, next_sibling),
+                ) as case:
+                    self.assertEqual(
+                        case.batch.tree_parent_indices.tolist(), [[-1, 0, 0]] * 3
+                    )
+                    self.assertEqual(
+                        case.batch.ngram_context[0].tolist(),
+                        [[6, 7, 1], [7, 1, 2], [7, 1, 3]],
+                    )
+                    self.assertEqual(
+                        case.batch.ngram_context[1].tolist(),
+                        [[10, 11, 4], [11, 4, 5], [17, 17, 17]],
+                    )
+                    self.assertEqual(
+                        case.batch.ngram_context[2].tolist(), [[17] * 3] * 3
+                    )
 
-            x = torch.arange(1, 19, dtype=torch.float32).reshape(9, 2)
-            layer = SimpleNamespace(
-                layer_id=0,
-                conv_channels=2,
-                short_conv_state_len=2,
-                short_conv_dilation=1,
-                conv1d=SimpleNamespace(weight=torch.ones(2, 1, 3)),
-            )
-            qwen4_exp.Qwen4ExpPLELayer._short_conv(layer, x, case.fb, case.batch)
-            self.assertEqual(
-                case.conv.layer_intermediate_cache(0)[0].tolist(),
-                [[[13, 1], [15, 2]], [[1, 3], [2, 4]], [[1, 5], [2, 6]]],
-            )
-            self.assertEqual(
-                case.conv.layer_intermediate_cache(0)[1].tolist(),
-                [[[21, 7], [23, 8]], [[7, 9], [8, 10]], [[0, 0], [0, 0]]],
-            )
+                    x = torch.arange(1, 19, dtype=torch.float32).reshape(9, 2)
+                    layer = SimpleNamespace(
+                        layer_id=0,
+                        conv_channels=2,
+                        short_conv_state_len=2,
+                        short_conv_dilation=1,
+                        conv1d=SimpleNamespace(weight=torch.ones(2, 1, 3)),
+                    )
+                    qwen4_exp.Qwen4ExpPLELayer._short_conv(
+                        layer, x, case.fb, case.batch
+                    )
+                    self.assertEqual(
+                        case.conv.layer_intermediate_cache(0)[0].tolist(),
+                        [[[13, 1], [15, 2]], [[1, 3], [2, 4]], [[1, 5], [2, 6]]],
+                    )
+                    self.assertEqual(
+                        case.conv.layer_intermediate_cache(0)[1].tolist(),
+                        [[[21, 7], [23, 8]], [[7, 9], [8, 10]], [[0, 0], [0, 0]]],
+                    )
 
-            qwen4_exp._commit_ple_batch(case.batch, case.fb)
-            torch.testing.assert_close(
-                case.ngram.intermediate_context[:3],
-                case.batch.ngram_context[:, :, 1:],
-            )
+                    qwen4_exp._commit_ple_batch(case.batch, case.fb)
+                    torch.testing.assert_close(
+                        case.ngram.intermediate_context[:3],
+                        case.batch.ngram_context[:, :, 1:],
+                    )
 
     def test_non_ngram_tree_remains_rejected(self):
         spec_info = SimpleNamespace(draft_token_num=3, topk=2)

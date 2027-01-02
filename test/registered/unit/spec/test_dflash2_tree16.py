@@ -709,7 +709,7 @@ class TestDFlash2Tree16CPU(CustomTestCase):
                 page_size=1,
             )
         )
-        self.assertIsNotNone(
+        self.assertIsNone(
             resolve_dflash_tree_verify_blocker(
                 selector_mode="tree",
                 is_draft_worker=False,

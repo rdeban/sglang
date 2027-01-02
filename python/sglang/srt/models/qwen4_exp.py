@@ -347,16 +347,17 @@ def _tree_parent_indices(
     next_token: torch.Tensor, next_sibling: torch.Tensor
 ) -> torch.Tensor:
     parents = torch.full_like(next_token, -1)
+    max_node = next_token.shape[1] - 1
     batch_indices = torch.arange(next_token.shape[0], device=next_token.device)
     for node in range(next_token.shape[1]):
         child = next_token[:, node]
-        child_index = child.clamp(min=0)
+        child_index = child.clamp(min=0, max=max_node)
         parents[batch_indices, child_index] = torch.where(
             child.ge(0), node, parents[batch_indices, child_index]
         )
 
         sibling = next_sibling[:, node]
-        sibling_index = sibling.clamp(min=0)
+        sibling_index = sibling.clamp(min=0, max=max_node)
         parents[batch_indices, sibling_index] = torch.where(
             sibling.ge(0), parents[:, node], parents[batch_indices, sibling_index]
         )
@@ -457,8 +458,12 @@ def _prepare_ple_batch(
         raise NotImplementedError("Qwen4 PLE is not compatible with two-batch overlap")
     spec_algorithm = forward_batch.spec_algorithm
     is_ngram = spec_algorithm is not None and spec_algorithm.is_ngram()
+    is_dflash_family = (
+        spec_algorithm is not None and spec_algorithm.is_dflash_family()
+    )
     if (
         not is_ngram
+        and not is_dflash_family
         and forward_batch.spec_info is not None
         and getattr(forward_batch.spec_info, "topk", 1) != 1
     ):
@@ -574,7 +579,7 @@ def _prepare_ple_batch(
         ).to(torch.int32)
 
     tree_parent_indices = None
-    if mode.is_target_verify() and is_ngram:
+    if mode.is_target_verify() and (is_ngram or is_dflash_family):
         linear_metadata = get_attn_backend().linear_attn_backend.forward_metadata
         if linear_metadata.retrieve_next_token is not None:
             tree_parent_indices = _tree_parent_indices(
@@ -2070,7 +2075,11 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        if not _is_npu and batch.mode.is_target_verify():
+        if (
+            not _is_npu
+            and batch.mode.is_target_verify()
+            and batch.tree_parent_indices is None
+        ):
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
                 can_fuse_qwen4_verify_conv,
                 fused_qwen4_verify_conv,

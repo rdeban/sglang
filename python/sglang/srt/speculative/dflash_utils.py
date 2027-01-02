@@ -203,6 +203,7 @@ _DFLASH_TREE_VERIFY_BACKENDS = frozenset(
         "FlashInferAttnBackend",
         "TritonAttnBackend",
         "FlashAttentionBackend",
+        "QwenSparseAttnBackend",
     }
 )
 
@@ -247,12 +248,6 @@ def resolve_dflash_tree_verify_blocker(
             return "draft model has no DFlash2 candidate selector"
     if attn_backend_name not in _DFLASH_TREE_VERIFY_BACKENDS:
         return f"target attention backend {attn_backend_name} lacks tree custom_mask support"
-    if need_mamba_verify_commit:
-        return "hybrid Mamba/GDN target verify commit does not yet support trees"
-    from sglang.srt.configs.hybrid_arch import mambaish_config
-
-    if model_config is not None and mambaish_config(model_config) is not None:
-        return "hybrid Mamba/GDN target models fall back until tree state commit lands"
     if ragged_verify_compact:
         return "ragged compact verify planner is incompatible with tree verify"
     if attn_backend_name == "FlashAttentionBackend" and int(page_size) > 1:
