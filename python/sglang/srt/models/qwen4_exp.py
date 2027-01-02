@@ -2075,11 +2075,7 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        if (
-            not _is_npu
-            and batch.mode.is_target_verify()
-            and batch.tree_parent_indices is None
-        ):
+        if not _is_npu and batch.mode.is_target_verify():
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
                 can_fuse_qwen4_verify_conv,
                 fused_qwen4_verify_conv,
@@ -2102,10 +2098,13 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.short_conv_dilation,
                 intermediate_cache,
             )
-            if can_fuse_qwen4_verify_conv(*conv_args):
+            if can_fuse_qwen4_verify_conv(
+                *conv_args, tree_parent_indices=batch.tree_parent_indices
+            ):
                 output = fused_qwen4_verify_conv(
                     *conv_args,
                     intermediate_state_indices=batch.intermediate_state_indices,
+                    tree_parent_indices=batch.tree_parent_indices,
                 )
                 return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:

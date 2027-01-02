@@ -505,8 +505,119 @@ def _qwen4_verify_conv_finish_kernel(
     tl.store(output_ptr + offsets, tl.where(valid, activated + residual, 0), mask)
 
 
+@triton.jit
+def _qwen4_verify_conv_tree_kernel(
+    x_ptr,
+    residual_ptr,
+    weight_ptr,
+    state_ptr,
+    indices_ptr,
+    intermediate_indices_ptr,
+    valid_ptr,
+    parent_ptr,
+    intermediate_ptr,
+    output_ptr,
+    state_stride0,
+    state_stride1,
+    state_stride2,
+    index_stride,
+    intermediate_index_stride,
+    parent_stride0,
+    parent_stride1,
+    cache_stride0,
+    cache_stride1,
+    cache_stride2,
+    cache_stride3,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    DILATION: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    HAS_INTERMEDIATE: tl.constexpr,
+    HAS_INTERMEDIATE_INDICES: tl.constexpr,
+    BLOCK_CHANNELS: tl.constexpr,
+):
+    token = tl.program_id(0)
+    req = token // WIDTH
+    node = token % WIDTH
+    channel = tl.program_id(1) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
+    ch_mask = channel < CHANNELS
+    slot = tl.load(indices_ptr + req * index_stride).to(tl.int64)
+    valid = tl.load(valid_ptr + token) != 0
+    cache_row = req.to(tl.int64)
+    if HAS_INTERMEDIATE and HAS_INTERMEDIATE_INDICES:
+        cache_row = tl.load(
+            intermediate_indices_ptr + req * intermediate_index_stride
+        ).to(tl.int64)
+
+    cur = node
+    state_pos = STATE_LEN
+    acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
+    for k in tl.static_range(0, STATE_LEN + 1):
+        if cur >= 0:
+            val = tl.load(
+                x_ptr + (req * WIDTH + cur) * CHANNELS + channel,
+                mask=ch_mask,
+                other=0.0,
+            )
+            if k < STATE_LEN:
+                cur = tl.load(
+                    parent_ptr + req * parent_stride0 + cur * parent_stride1
+                ).to(tl.int32)
+        else:
+            state_pos -= 1
+            val = tl.load(
+                state_ptr
+                + slot * state_stride0
+                + channel * state_stride1
+                + state_pos * state_stride2,
+                mask=ch_mask,
+                other=0.0,
+            ).to(x_ptr.dtype.element_ty)
+
+        if HAS_INTERMEDIATE and k < STATE_LEN:
+            tl.store(
+                intermediate_ptr
+                + cache_row * cache_stride0
+                + node * cache_stride1
+                + channel * cache_stride2
+                + (STATE_LEN - 1 - k) * cache_stride3,
+                tl.where(valid, val, 0),
+                mask=ch_mask,
+            )
+        if k % DILATION == 0:
+            w_col = KERNEL_SIZE - 1 - (k // DILATION)
+            w = tl.load(
+                weight_ptr + channel * KERNEL_SIZE + w_col,
+                mask=ch_mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc += val.to(tl.float32) * w
+
+    conv_bf16 = round_bf16_to_fp32(acc)
+    activated = round_bf16_to_fp32(conv_bf16 * tl.sigmoid(conv_bf16))
+    residual = tl.load(
+        residual_ptr + token * CHANNELS + channel, mask=ch_mask, other=0.0
+    ).to(tl.float32)
+    tl.store(
+        output_ptr + token * CHANNELS + channel,
+        tl.where(valid, activated + residual, 0),
+        mask=ch_mask,
+    )
+
+
 def can_fuse_qwen4_verify_conv(
-    x, residual, weight, state, state_indices, valid, width, dilation, intermediate
+    x,
+    residual,
+    weight,
+    state,
+    state_indices,
+    valid,
+    width,
+    dilation,
+    intermediate,
+    *,
+    tree_parent_indices: torch.Tensor | None = None,
 ):
     return (
         x.is_cuda
@@ -535,8 +646,18 @@ def can_fuse_qwen4_verify_conv(
         and weight.shape[:2] == (x.shape[1], 1)
         and weight.device == x.device
         and weight.dtype == x.dtype
+        and weight.is_contiguous()
         and dilation > 0
         and state.shape[2] == (weight.shape[2] - 1) * dilation
+        and (
+            tree_parent_indices is None
+            or (
+                tree_parent_indices.ndim == 2
+                and tree_parent_indices.shape == (state_indices.numel(), width)
+                and tree_parent_indices.dtype in (torch.int32, torch.int64)
+                and tree_parent_indices.device == x.device
+            )
+        )
         and (
             intermediate is None
             or (
@@ -563,10 +684,20 @@ def fused_qwen4_verify_conv(
     intermediate,
     *,
     intermediate_state_indices: torch.Tensor | None = None,
+    tree_parent_indices: torch.Tensor | None = None,
 ):
-    """Verify a draft block and save step windows in request or batch rows."""
+    """Verify a draft block or tree and save step windows in request or batch rows."""
     if not can_fuse_qwen4_verify_conv(
-        x, residual, weight, state, state_indices, valid, width, dilation, intermediate
+        x,
+        residual,
+        weight,
+        state,
+        state_indices,
+        valid,
+        width,
+        dilation,
+        intermediate,
+        tree_parent_indices=tree_parent_indices,
     ):
         raise ValueError("unsupported input for Qwen4 PLE verify convolution")
     if intermediate_state_indices is not None and (
@@ -580,6 +711,39 @@ def fused_qwen4_verify_conv(
         return output
     requests = state_indices.numel()
     channels, state_len = state.shape[1:]
+    if tree_parent_indices is not None:
+        block_channels = 128
+        _qwen4_verify_conv_tree_kernel[
+            (requests * width, triton.cdiv(channels, block_channels))
+        ](
+            x,
+            residual,
+            weight,
+            state,
+            state_indices,
+            intermediate_state_indices,
+            valid,
+            tree_parent_indices,
+            intermediate if intermediate is not None else x,
+            output,
+            *state.stride(),
+            state_indices.stride(0),
+            intermediate_state_indices.stride(0)
+            if intermediate_state_indices is not None
+            else 0,
+            *tree_parent_indices.stride(),
+            *(intermediate.stride() if intermediate is not None else (0, 0, 0, 0)),
+            CHANNELS=channels,
+            WIDTH=width,
+            KERNEL_SIZE=weight.shape[2],
+            DILATION=dilation,
+            STATE_LEN=state_len,
+            HAS_INTERMEDIATE=intermediate is not None,
+            HAS_INTERMEDIATE_INDICES=intermediate_state_indices is not None,
+            BLOCK_CHANNELS=block_channels,
+            enable_fp_fusion=False,
+        )
+        return output
     conv_input = torch.empty(
         (requests, channels, state_len + width), dtype=x.dtype, device=x.device
     )
