@@ -466,10 +466,13 @@ class TestLosslessVerifyDefault(CustomTestCase):
         from sglang.srt import runtime_context as rc
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
+        spec_alg = SpeculativeAlgorithm.EAGLE if spec else SpeculativeAlgorithm.NONE
         fake = types.SimpleNamespace(
             hybrid_gdn_config=object() if gdn else None,
-            spec_algorithm=types.SimpleNamespace(is_none=lambda: not spec),
+            spec_algorithm=spec_alg,
+            _is_spec_tree_verify=lambda: spec_alg.uses_tree_verify(rc.get_spec()),
         )
         args = dict(speculative_eagle_topk=1, speculative_num_draft_tokens=4)
         args.update(fields)
@@ -502,6 +505,15 @@ class TestLosslessVerifyDefault(CustomTestCase):
                     linear_attn_verify_backend="triton",
                 ),
             ),
+            # Tree verify always runs the Triton tree verify kernel.
+            ("tree verify", dict(speculative_eagle_topk=4)),
+            (
+                "tree verify with flashinfer decode",
+                dict(
+                    speculative_eagle_topk=4,
+                    linear_attn_decode_backend="flashinfer",
+                ),
+            ),
         ):
             with self.subTest(name):
                 enabled, substituted = self._resolve(**kwargs)
@@ -513,7 +525,6 @@ class TestLosslessVerifyDefault(CustomTestCase):
             ("no speculative decoding", dict(spec=False), None),
             ("not GDN", dict(gdn=False), None),
             ("other platform", dict(platform=dict(is_cuda=False, is_hip=False)), None),
-            ("tree verify", dict(speculative_eagle_topk=4), None),
             ("replayssm", dict(enable_linear_replayssm=True), None),
             ("replayssm spec", dict(enable_linear_replayssm_spec=True), None),
             ("flashinfer decode", dict(linear_attn_decode_backend="flashinfer"), False),

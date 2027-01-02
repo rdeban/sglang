@@ -1652,6 +1652,8 @@ def _recon_kernel(
     step_ptr,
     track_dest_ptr,
     track_step_ptr,
+    accept_index_ptr,
+    accept_lens_ptr,
     V,
     K,
     num_slots,
@@ -1662,6 +1664,7 @@ def _recon_kernel(
     NVB: tl.constexpr,
     USE_PTX: tl.constexpr,
     HAS_TRACK: tl.constexpr,
+    HAS_ACCEPT_INDEX: tl.constexpr,
     s_l,
     s_slot,
     s_hv,
@@ -1681,6 +1684,8 @@ def _recon_kernel(
     cg_slot,
     cg_t,
     cg_hv,
+    ai_r,
+    ai_c,
 ):
     pid_l = tl.program_id(0).to(tl.int64)
     pid_r = tl.program_id(1)
@@ -1729,8 +1734,23 @@ def _recon_kernel(
     hv_v_k = hv * s_hv + o_v[:, None] * s_v + o_k[None, :] * s_k
     layer_base = pid_l * s_l + hv_v_k
     h = tl.load(ssm_ptr + layer_base + pool * s_slot, mask=m, other=0.0).to(tl.float32)
-    for t in range(BLOCK):
-        if t <= max_step:
+    if HAS_ACCEPT_INDEX:
+        accept_len = tl.load(accept_lens_ptr + pid_r).to(tl.int32)
+        n_steps = tl.minimum(accept_len, BLOCK)
+        # accept_index[pid_r, 0] is always the root token (pid_r * draft_width),
+        # even when adaptive spec shrinks draft_width below allocated BLOCK.
+        row_off = tl.load(accept_index_ptr + pid_r * ai_r).to(tl.int32)
+    else:
+        n_steps = max_step + 1
+        row_off = 0
+    for pos in range(BLOCK):
+        if pos < n_steps:
+            t = (
+                tl.load(accept_index_ptr + pid_r * ai_r + pos * ai_c).to(tl.int32)
+                - row_off
+                if HAS_ACCEPT_INDEX
+                else pos
+            )
             g = tl.load(
                 g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv
             ).to(tl.float32)
@@ -1790,6 +1810,8 @@ def _reconstruct_ssm_from_tuples(
     use_ptx: Optional[bool] = None,
     track_dest_indices=None,
     track_step_indices=None,
+    accept_index: Optional[torch.Tensor] = None,
+    accept_lens: Optional[torch.Tensor] = None,
 ):
     """Replay h = exp(g) * h + k outer u from ``ssm_states[pool]`` through the
     accepted step into ``ssm_states[dest]`` (default ``pool``), optionally
@@ -1822,6 +1844,14 @@ def _reconstruct_ssm_from_tuples(
     # output element runs its own independent scalar recurrence, so the result
     # is bit-identical for any warp count. Index tensors cast in-kernel to avoid
     # per-step dtype copy kernels.
+    has_accept_index = accept_index is not None and accept_lens is not None
+    if has_accept_index:
+        ai_c = accept_index.contiguous()
+        al_c = accept_lens.contiguous()
+        ai_s0, ai_s1 = ai_c.stride()
+    else:
+        ai_c = al_c = None
+        ai_s0 = ai_s1 = 0
     _recon_kernel[grid](
         ssm_states,
         u_cache,
@@ -1833,6 +1863,8 @@ def _reconstruct_ssm_from_tuples(
         step_indices.contiguous(),
         track_dest_indices.contiguous() if has_track else None,
         track_step_indices.contiguous() if has_track else None,
+        ai_c,
+        al_c,
         V,
         K,
         ssm_states.shape[1],
@@ -1843,10 +1875,13 @@ def _reconstruct_ssm_from_tuples(
         NVB,
         _REPLAY_USE_PTX if use_ptx is None else use_ptx,
         has_track,
+        has_accept_index,
         *ssm_states.stride(),
         *u_cache.stride(),
         *k_cache.stride(),
         *g_cache.stride(),
+        ai_s0,
+        ai_s1,
         num_warps=4,
     )
 
@@ -2251,6 +2286,8 @@ class HybridLinearAttnBackend(AttentionBackend):
         model,
         req_pool_indices: Optional[torch.Tensor] = None,
         state_slots: Optional[ForwardStateSlots] = None,
+        accept_index: Optional[torch.Tensor] = None,
+        accept_lens: Optional[torch.Tensor] = None,
     ):
         """Commit accepted Mamba states; PP rows identify the delayed batch.
         Writes ``state_slots``; ``mamba_track_indices`` only says whether to track."""
@@ -2439,6 +2476,8 @@ class HybridLinearAttnBackend(AttentionBackend):
                 track_step_indices=(
                     mamba_steps_to_track if mamba_track_indices is not None else None
                 ),
+                accept_index=accept_index,
+                accept_lens=accept_lens,
             )
 
         assert (

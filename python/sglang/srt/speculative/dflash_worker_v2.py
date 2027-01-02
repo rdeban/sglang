@@ -3742,6 +3742,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 state_slots=attn_backend.forward_state_slots(
                     num_requests, batch.mamba_track_indices
                 ),
+                accept_index=accept_index,
+                accept_lens=commit_lens if accept_index is not None else None,
             )
 
     def _ensure_accept_bonus_buffers(self, bs: int) -> None:

@@ -411,14 +411,14 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # per-slot pitch spans ALL layers' state, not HV*K*V. int64: envelope
         # pitches overflow an int32 index product.
         idx = tl.load(h0_indices + i_n).to(tl.int64)
+        p_h0 = (
+            h0_source
+            + idx * stride_h0_source
+            + i_hv * K * V
+            + o_v[None, :] * K
+            + o_k[:, None]
+        )
         if idx >= 0:
-            p_h0 = (
-                h0_source
-                + idx * stride_h0_source
-                + i_hv * K * V
-                + o_v[None, :] * K
-                + o_k[:, None]
-            )
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     # Preload tree attention data if needed
@@ -443,23 +443,113 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
     step_idx = 0
     for _ in range(0, T):
-        # Tree attention: load parent's cached state
+        # Tree attention: load parent's cached state (from intermediate_ssm or
+        # by replaying the root-to-parent (u, k, g) tuples on a branch).
         if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
             # step_idx == 0 uses b_h from USE_INITIAL_STATE
             if step_idx != 0 and cache_idx >= 0:
                 parent_step_idx = tl.sum(
                     tl.where(token_indices == step_idx, parent_idx_tokens, 0)
                 )
-                step_offset = parent_step_idx * HV * K * V
-                cache_ptr = (
-                    intermediate_states_buffer
-                    + cache_idx * cache_steps * HV * K * V
-                    + step_offset
-                    + i_hv * K * V
-                    + o_v[None, :] * K
-                    + o_k[:, None]
-                )
-                b_h = tl.load(cache_ptr, mask=mask_h, other=0).to(tl.float32)
+                if CACHE_INTERMEDIATE_STATES:
+                    step_offset = parent_step_idx * HV * K * V
+                    cache_ptr = (
+                        intermediate_states_buffer
+                        + cache_idx * cache_steps * HV * K * V
+                        + step_offset
+                        + i_hv * K * V
+                        + o_v[None, :] * K
+                        + o_k[:, None]
+                    )
+                    b_h = tl.load(cache_ptr, mask=mask_h, other=0).to(tl.float32)
+                elif CACHE_U_TUPLES:
+                    if parent_step_idx != step_idx - 1:
+                        # Topological order (parent[i] < i) means ancestors in
+                        # ascending index order 0..parent_step_idx form the
+                        # exact root-to-parent path.
+                        path_mask = tl.zeros((NP2_T,), dtype=tl.int32)
+                        cur = parent_step_idx
+                        for _hop in range(0, T):
+                            path_mask = tl.where(token_indices == cur, 1, path_mask)
+                            if cur > 0:
+                                cur = tl.sum(
+                                    tl.where(token_indices == cur, parent_idx_tokens, 0)
+                                )
+                        b_h = tl.zeros([BK, BV], dtype=tl.float32)
+                        if USE_INITIAL_STATE:
+                            if idx >= 0:
+                                b_h += tl.load(p_h0, mask=mask_h, other=0).to(
+                                    tl.float32
+                                )
+                        for m in range(0, T):
+                            if m <= parent_step_idx:
+                                in_path = tl.sum(
+                                    tl.where(token_indices == m, path_mask, 0)
+                                )
+                                if in_path != 0:
+                                    # Recompute k_m and g_m from read-only inputs
+                                    # rather than reading k_states_buffer /
+                                    # g_states_buffer (written only by i_v == 0),
+                                    # avoiding any cross-CTA race on i_v > 0.
+                                    k_m = tl.load(
+                                        k + (bos + m) * stride_k + i_h * K + o_k,
+                                        mask=mask_k,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    if USE_QK_L2NORM_IN_KERNEL:
+                                        if MATCH_CUTEDSL_DECODE:
+                                            k_m_sq = _cutedsl_qk_sum_squares(k_m, BK)
+                                            k_m *= tl.rsqrt(k_m_sq + 1e-6)
+                                        else:
+                                            k_m_sq = tl.sum(k_m * k_m)
+                                            k_m *= 1.0 / tl.sqrt(k_m_sq + 1e-6)
+                                    a_m = tl.load(
+                                        a + (bos + m) * stride_a + i_hv
+                                    ).to(tl.float32)
+                                    A_log_m = tl.load(p_A_log).to(tl.float32)
+                                    dt_bias_m = tl.load(p_dt_bias).to(tl.float32)
+                                    x_m = a_m + dt_bias_m
+                                    beta_x_m = softplus_beta * x_m
+                                    softplus_x_m = tl.where(
+                                        beta_x_m <= softplus_threshold,
+                                        (1.0 / softplus_beta)
+                                        * tl.log(1.0 + tl.exp(beta_x_m)),
+                                        x_m,
+                                    )
+                                    g_m = -tl.exp(A_log_m) * softplus_x_m
+                                    u_m = tl.load(
+                                        u_states_buffer
+                                        + cache_idx * cache_steps * HV * V
+                                        + m * HV * V
+                                        + i_hv * V
+                                        + o_v,
+                                        mask=mask_v,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    e_m = tl.exp(g_m)
+                                    if _PTX_NARROW_KDA_ADD:
+                                        decayed = tl.inline_asm_elementwise(
+                                            "mul.rn.f32 $0, $1, $2;",
+                                            "=f,f,f",
+                                            [b_h, e_m],
+                                            dtype=tl.float32,
+                                            is_pure=True,
+                                            pack=1,
+                                        )
+                                        b_h = tl.inline_asm_elementwise(
+                                            "fma.rn.f32 $0, $1, $2, $3;",
+                                            "=f,f,f,f",
+                                            [k_m[:, None], u_m[None, :], decayed],
+                                            dtype=tl.float32,
+                                            is_pure=True,
+                                            pack=1,
+                                        )
+                                    else:
+                                        b_h = tl.fma(
+                                            k_m[:, None], u_m[None, :], b_h * e_m
+                                        )
+                                    if ROUND_STATE_TO_BF16:
+                                        b_h = b_h.to(tl.bfloat16).to(tl.float32)
 
         # Load inputs
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)

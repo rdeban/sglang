@@ -4360,10 +4360,10 @@ class KVCacheConfigurator:
 
         The tuple replay is bit-identical to the snapshot verify, so it is used
         wherever it is supported: a GDN hybrid model verifying a linear draft
-        chain with the Triton verify kernel on CUDA or ROCm. Everything else
-        (tree verify, KDA, ReplaySSM, unified memory, ragged verify, FlashInfer
-        verify, the AMD monokernel, other platforms) keeps the full-state
-        snapshots.
+        chain or speculative tree with the Triton verify kernel on CUDA or ROCm.
+        Everything else (KDA, ReplaySSM, unified memory, ragged verify,
+        FlashInfer linear verify, the AMD monokernel, other platforms) keeps
+        the full-state snapshots.
         """
         if self.hybrid_gdn_config is None or self.spec_algorithm.is_none():
             return False
@@ -4375,19 +4375,16 @@ class KVCacheConfigurator:
         )
 
         mamba = get_exec().mamba
+        is_tree = self._is_spec_tree_verify()
+        backends = model_execution_config(ModelRole.TARGET).linear_attn_backends
+        uses_triton = is_tree or (
+            backends.verify.is_triton() and not backends.verify_substituted
+        )
         return (
-            get_spec().speculative_eagle_topk == 1
-            and not self._is_spec_tree_verify()
+            (get_spec().speculative_eagle_topk == 1 or is_tree)
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
-            # Triton writes tuples only when explicitly chosen; a substituted
-            # verify keeps the snapshots.
-            and (
-                backends := model_execution_config(
-                    ModelRole.TARGET
-                ).linear_attn_backends
-            ).verify.is_triton()
-            and not backends.verify_substituted
+            and uses_triton
             and not get_memory().enable_unified_memory
             # The verify reshapes the batch to a fixed draft width.
             and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
@@ -4427,6 +4424,7 @@ class KVCacheConfigurator:
             or get_spec().speculative_num_draft_tokens,
             speculative_eagle_topk=get_spec().speculative_eagle_topk,
             enable_linear_lossless_verify=True,
+            is_tree_verify=self._is_spec_tree_verify(),
         )
         return int(per_req * pp_layer_scale) * n_slots
 

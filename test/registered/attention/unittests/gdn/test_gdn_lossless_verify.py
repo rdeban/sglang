@@ -409,9 +409,145 @@ class TestGdnLosslessVerify(CustomTestCase):
                     )
                 )
 
-    def test_rejects_tree_verify(self):
-        with self.assertRaises(ValueError):
-            _pool(True, 4, 16, 32, torch.float32, topk=2)
+    def test_tree_verify_matches_snapshots(self):
+        """Tree verify with (u, k, g) tuple replay is bit-identical to full
+        intermediate_ssm snapshots for verify outputs, main commit, and radix
+        track commit."""
+        d = 8
+        rpt = torch.tensor(
+            [
+                [-1, 0, 1, 0, 3, 1, 4, 2],
+                [-1, 0, 0, 1, 2, 3, 4, 5],
+                [-1, 0, 1, 2, 3, 0, 5, 6],
+                [-1, 0, 1, 0, 1, 2, 3, 4],
+                [-1, 0, 0, 0, 1, 2, 3, 4],
+            ],
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        # Valid root-to-node paths for each request (req 4 rejects all).
+        paths = [
+            [0, 3, 4, 6],
+            [0, 2, 4, 6],
+            [0, 5, 6, 7],
+            [0, 1, 4],
+            [],
+        ]
+        accept_index = torch.full((N, d), -1, dtype=torch.int32, device=DEVICE)
+        accept_lens = torch.zeros(N, dtype=torch.int32, device=DEVICE)
+        last = torch.full((N,), -1, dtype=torch.int64, device=DEVICE)
+        track = torch.full((N,), -1, dtype=torch.int64, device=DEVICE)
+        for i, p in enumerate(paths):
+            accept_lens[i] = len(p)
+            if p:
+                for pos, node in enumerate(p):
+                    accept_index[i, pos] = i * d + node
+                last[i] = p[-1]
+                track[i] = p[len(p) // 2]
+        track_idx = torch.tensor(TRACK_SLOTS, dtype=torch.int64, device=DEVICE)
+
+        for ssm_dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(ssm_dtype=ssm_dtype):
+                stock = _pool(False, d, 16, 32, ssm_dtype, topk=2)
+                lossless = _pool(True, d, 16, 32, ssm_dtype, topk=2)
+                _fill([stock, lossless], seed=17)
+                inputs = _inputs(d, 16, 32, seed=18, n=N)
+                slots = torch.tensor(SLOTS, dtype=torch.int32, device=DEVICE)
+                cu = torch.arange(0, N * d + 1, d, dtype=torch.int32, device=DEVICE)
+                rows = torch.arange(N, dtype=torch.int32, device=DEVICE)
+                outs_stock, outs_lossless = [], []
+                for layer, x in enumerate(inputs):
+                    ls = stock.mamba_cache.at_layer_idx(layer)
+                    lt = lossless.mamba_cache.at_layer_idx(layer)
+                    outs_stock.append(
+                        fused_sigmoid_gating_delta_rule_update(
+                            **x,
+                            initial_state_source=ls.temporal,
+                            initial_state_indices=slots,
+                            cu_seqlens=cu,
+                            use_qk_l2norm_in_kernel=True,
+                            softplus_beta=1.0,
+                            softplus_threshold=20.0,
+                            disable_state_update=True,
+                            intermediate_states_buffer=ls.intermediate_ssm,
+                            intermediate_state_indices=rows,
+                            cache_steps=d,
+                            retrieve_parent_token=rpt,
+                        )
+                    )
+                    outs_lossless.append(
+                        fused_sigmoid_gating_delta_rule_update(
+                            **x,
+                            initial_state_source=lt.temporal,
+                            initial_state_indices=slots,
+                            cu_seqlens=cu,
+                            use_qk_l2norm_in_kernel=True,
+                            softplus_beta=1.0,
+                            softplus_threshold=20.0,
+                            disable_state_update=True,
+                            intermediate_states_buffer=None,
+                            intermediate_state_indices=rows,
+                            cache_steps=d,
+                            retrieve_parent_token=rpt,
+                            u_states_buffer=lt.intermediate_ssm_u,
+                            k_states_buffer=lt.intermediate_ssm_k,
+                            g_states_buffer=lt.intermediate_ssm_g,
+                        )
+                    )
+                for a, b in zip(outs_stock, outs_lossless):
+                    if ssm_dtype == torch.float32:
+                        self.assertTrue(
+                            torch.equal(a, b), "fp32 tree verify output differs"
+                        )
+                    else:
+                        # Snapshot tree verify reloads bf16 intermediate_ssm at
+                        # every edge, whereas tuple replay keeps FP32 precision
+                        # across tree hops (matching linear-chain verify).
+                        torch.testing.assert_close(a, b, rtol=1e-2, atol=1e-2)
+                hlab._reconstruct_ssm_from_tuples(
+                    lossless.mamba_cache.temporal,
+                    lossless.mamba_cache.intermediate_ssm_u,
+                    lossless.mamba_cache.intermediate_ssm_k,
+                    lossless.mamba_cache.intermediate_ssm_g,
+                    slots,
+                    rows,
+                    last,
+                    track_dest_indices=track_idx,
+                    track_step_indices=track,
+                    accept_index=accept_index,
+                    accept_lens=accept_lens,
+                )
+                for i in range(N):
+                    if last[i] >= 0:
+                        if ssm_dtype == torch.float32:
+                            self.assertTrue(
+                                torch.equal(
+                                    lossless.mamba_cache.temporal[:, SLOTS[i]],
+                                    stock.mamba_cache.intermediate_ssm[:, i, last[i]],
+                                )
+                            )
+                        else:
+                            torch.testing.assert_close(
+                                lossless.mamba_cache.temporal[:, SLOTS[i]],
+                                stock.mamba_cache.intermediate_ssm[:, i, last[i]],
+                                rtol=1e-2,
+                                atol=1e-2,
+                            )
+                    if track[i] >= 0:
+                        if ssm_dtype == torch.float32:
+                            self.assertTrue(
+                                torch.equal(
+                                    lossless.mamba_cache.temporal[:, TRACK_SLOTS[i]],
+                                    stock.mamba_cache.intermediate_ssm[:, i, track[i]],
+                                )
+                            )
+                        else:
+                            torch.testing.assert_close(
+                                lossless.mamba_cache.temporal[:, TRACK_SLOTS[i]],
+                                stock.mamba_cache.intermediate_ssm[:, i, track[i]],
+                                rtol=1e-2,
+                                atol=1e-2,
+                            )
 
     def test_fused_track_and_commit_single_pass_boundaries(self):
         """Single-pass fused replay matches the two-pass track-then-main replay

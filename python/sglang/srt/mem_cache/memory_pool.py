@@ -214,15 +214,11 @@ def check_linear_lossless_verify(
 ) -> None:
     """Reject configurations the lossless GDN tuple verify cannot serve.
 
-    The replay applies the accepted steps of one linear draft chain with the
-    GDN scalar gate. KVCacheConfigurator only enables it where this holds;
-    the pool re-checks so a direct construction cannot silently fall back.
+    The replay applies the accepted steps of a linear draft chain or
+    speculative tree with the GDN scalar gate. KVCacheConfigurator only enables
+    it where this holds; the pool re-checks so a direct construction cannot
+    silently fall back.
     """
-    if speculative_eagle_topk != 1:
-        raise ValueError(
-            "enable_linear_lossless_verify requires a linear draft chain "
-            f"(speculative_eagle_topk == 1), got {speculative_eagle_topk!r}."
-        )
     if is_kda:
         raise ValueError(
             "enable_linear_lossless_verify supports GDN layers only (KDA has a "

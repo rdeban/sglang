@@ -879,7 +879,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
 
-    def _assert_lossless_verify_kernel(self):
+    def _assert_lossless_verify_kernel(
+        self, retrieve_parent_token: Optional[torch.Tensor] = None
+    ):
         """Only the Triton verify kernel writes the (u, k, g) tuple ring.
 
         The pool allocates the ring only when the verify backend resolves to
@@ -891,7 +893,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         Runs exactly once: this sits in forward_extend, i.e. once per GDN layer
         per verify step, so the isinstance must not stay on the hot path.
         """
-        kernel = self.kernel_dispatcher.verify_kernel
+        kernel = self.kernel_dispatcher._get_target_verify_kernel(
+            retrieve_parent_token
+        )
         if not isinstance(kernel, TritonGDNKernel):
             raise RuntimeError(
                 "The lossless GDN tuple verify requires the Triton GDN verify "
@@ -2109,13 +2113,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 _lossless = u_tuple_cache is not None
                 if _lossless:
                     if not self._lossless_kernel_checked:
-                        self._assert_lossless_verify_kernel()
-                    # Runtime half of the topk == 1 gate: the replay follows
-                    # one linear chain and cannot honour tree parents.
-                    assert retrieve_parent_token is None, (
-                        "The lossless GDN tuple verify got an EAGLE tree verify "
-                        "batch; it supports --speculative-eagle-topk 1 only."
-                    )
+                        self._assert_lossless_verify_kernel(retrieve_parent_token)
                 # The recurrent fallback needs the per-draft snapshots (or the
                 # lossless tuples), which the pool gates OFF under
                 # --enable-linear-replayssm-spec (the same flag that makes

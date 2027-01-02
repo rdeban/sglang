@@ -1437,6 +1437,8 @@ def commit_mamba_states_after_verify(
             model=model_runner.model,
             req_pool_indices=batch.req_pool_indices[:bs],
             state_slots=state_slots,
+            accept_index=accept_index,
+            accept_lens=accept_lens,
         )
 
 
